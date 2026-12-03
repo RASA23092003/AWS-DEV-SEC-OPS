@@ -1,5 +1,323 @@
 version: 0.2
 
+env:
+  secrets-manager:
+    LOGIN: dev/sonar:sonartoken
+    HOST: dev/sonar:HOST
+    Organization: dev/sonar:Organization
+    Project: dev/sonar:Project
+
+  variables:
+    SONAR_SCANNER_URL: "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-8.5.0.16571-linux-x64.zip"
+    TRIVY_URL: "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+    DEP_CHECK_URL: "https://github.com/dependency-check/DependencyCheck/releases/download/v13.0.0/dependency-check-13.0.0-release.zip"
+
+    S3_BUCKET_NAME: "bucket-zomato"
+    IMAGE_REPO_NAME: "zomato"
+    IMAGE_TAG: ""
+
+    # Leave empty to report vulnerabilities without failing on CVSS.
+    # Set, for example, to "7" to fail Dependency-Check at CVSS 7 or higher.
+    DEP_CHECK_FAIL_CVSS: ""
+
+    # false = report Trivy image findings but do not fail the build.
+    # true  = fail the build when HIGH/CRITICAL image findings exist.
+    TRIVY_FAIL_IMAGE: "false"
+
+    # EFS is optional. If it is already mounted, it is used as the
+    # Dependency-Check data cache. Otherwise a local cache is used.
+    EFS_MOUNT_TARGET: "fs-0bf13c4512dd31b19.efs.ap-south-1.amazonaws.com:/"
+    EFS_MOUNT_DIR: "/efs"
+    EFS_MOUNT_OPTIONS: "nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport"
+    FALLBACK_MANUAL_MOUNT: "false"
+    FAIL_ON_EFS_MOUNT: "false"
+    MANUAL_MOUNT_MAX_RETRIES: "6"
+
+    DP_CHECK_DATA_DIR: "/efs/dependency-check-data"
+    DP_CHECK_REPORT_DIR: "dependency-check-reports"
+    TRIVY_EXIT_SEVERITIES: "HIGH,CRITICAL"
+
+    RUN_DP_CHECK: "true"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+    commands:
+      - echo "===== INSTALL PHASE ====="
+      - aws --version
+
+  pre_build:
+    commands:
+      - echo "===== PRE_BUILD PHASE ====="
+      - |
+        set -e
+
+        echo "Installing required operating-system packages..."
+        if command -v apt-get >/dev/null 2>&1; then
+          apt-get update -y
+          DEBIAN_FRONTEND=noninteractive apt-get install -y jq curl unzip wget default-jre nfs-common util-linux
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf install -y jq curl unzip wget java-17-amazon-corretto nfs-utils util-linux
+        elif command -v yum >/dev/null 2>&1; then
+          yum install -y jq curl unzip wget java-17-amazon-corretto nfs-utils util-linux
+        else
+          echo "ERROR: No supported package manager found."
+          exit 1
+        fi
+
+        echo "Checking required tools..."
+        command -v java
+        command -v mountpoint
+        command -v find
+        command -v jq
+        command -v curl
+        java -version
+
+      - echo "===== PREPARING REPORT AND CACHE DIRECTORIES ====="
+      - mkdir -p dependency-check-reports trivy-reports bin dc_tmp
+
+      - |
+        set -e
+
+        echo "===== OPTIONAL EFS CHECK ====="
+        mkdir -p "$EFS_MOUNT_DIR"
+
+        if mountpoint -q "$EFS_MOUNT_DIR"; then
+          echo "EFS is already mounted at $EFS_MOUNT_DIR."
+        elif [ "$FALLBACK_MANUAL_MOUNT" = "true" ]; then
+          echo "Attempting to mount EFS..."
+          MAX_RETRIES="${MANUAL_MOUNT_MAX_RETRIES:-6}"
+          COUNT=0
+          MOUNT_SUCCESS=0
+
+          while [ "$COUNT" -lt "$MAX_RETRIES" ]; do
+            if mount -t nfs4 -o "$EFS_MOUNT_OPTIONS" "$EFS_MOUNT_TARGET" "$EFS_MOUNT_DIR"; then
+              MOUNT_SUCCESS=1
+              break
+            fi
+            COUNT=$((COUNT + 1))
+            echo "EFS mount attempt $COUNT failed."
+            sleep 10
+          done
+
+          if [ "$MOUNT_SUCCESS" -eq 1 ]; then
+            echo "EFS mount succeeded."
+          elif [ "$FAIL_ON_EFS_MOUNT" = "true" ]; then
+            echo "ERROR: EFS mount failed and FAIL_ON_EFS_MOUNT=true."
+            exit 1
+          else
+            echo "EFS mount failed. Dependency-Check will use a local cache."
+          fi
+        elif [ "$FAIL_ON_EFS_MOUNT" = "true" ]; then
+          echo "ERROR: EFS is not mounted and manual mounting is disabled."
+          exit 1
+        else
+          echo "EFS is not mounted. Dependency-Check will use a local cache."
+        fi
+
+        if mountpoint -q "$EFS_MOUNT_DIR"; then
+          mkdir -p "$DP_CHECK_DATA_DIR"
+          echo "Dependency-Check cache: $DP_CHECK_DATA_DIR"
+        else
+          DP_CHECK_DATA_DIR="$CODEBUILD_SRC_DIR/.dependency-check-data"
+          mkdir -p "$DP_CHECK_DATA_DIR"
+          echo "Dependency-Check local cache: $DP_CHECK_DATA_DIR"
+        fi
+
+      - echo "===== INSTALLING SONARSCANNER ====="
+      - |
+        set -e
+        curl -fSL "$SONAR_SCANNER_URL" -o sonar-scanner.zip
+        unzip -oq sonar-scanner.zip
+        SCANNER_BIN="$(find . -maxdepth 4 -type f -path './sonar-scanner-*/bin/sonar-scanner' | head -n 1)"
+
+        if [ -z "$SCANNER_BIN" ]; then
+          echo "ERROR: SonarScanner executable was not found after extraction."
+          exit 1
+        fi
+
+        chmod +x "$SCANNER_BIN"
+        echo "SonarScanner installed at: $SCANNER_BIN"
+        "$SCANNER_BIN" --version
+
+      - echo "===== INSTALLING OWASP DEPENDENCY-CHECK ====="
+      - |
+        set -e
+        curl -fSL "$DEP_CHECK_URL" -o depcheck.zip
+        unzip -oq depcheck.zip -d dc_tmp
+
+        DCPATH="$(find dc_tmp -type f -name dependency-check.sh | head -n 1)"
+        if [ -z "$DCPATH" ]; then
+          echo "ERROR: Dependency-Check executable was not found in the downloaded archive."
+          exit 1
+        fi
+
+        chmod +x "$DCPATH"
+        echo "Dependency-Check executable: $DCPATH"
+        echo "Dependency-Check installation verified."
+
+      - echo "===== INSTALLING TRIVY ====="
+      - |
+        set -e
+        curl -fSL "$TRIVY_URL" -o trivy.tar.gz
+        tar -xzf trivy.tar.gz -C bin trivy
+        chmod +x bin/trivy
+        ./bin/trivy --version
+
+      - echo "===== PRE_BUILD COMPLETE ====="
+      - docker --version
+
+  build:
+    commands:
+      - echo "===== BUILD PHASE ====="
+      - |
+        set -e
+
+        echo "Installing Node.js dependencies..."
+        if [ -f package-lock.json ]; then
+          npm ci --legacy-peer-deps
+        else
+          npm install --legacy-peer-deps
+        fi
+
+      - |
+        set -e
+
+        echo "===== OWASP DEPENDENCY-CHECK ====="
+
+        if [ "$RUN_DP_CHECK" = "true" ]; then
+          DCPATH="$(find dc_tmp -type f -name dependency-check.sh | head -n 1)"
+          if [ -z "$DCPATH" ] || [ ! -x "$DCPATH" ]; then
+            echo "ERROR: Dependency-Check executable is missing or not executable."
+            exit 1
+          fi
+
+          if mountpoint -q "$EFS_MOUNT_DIR"; then
+            DC_DATA_DIR="$DP_CHECK_DATA_DIR"
+          else
+            DC_DATA_DIR="$CODEBUILD_SRC_DIR/.dependency-check-data"
+          fi
+          mkdir -p "$DC_DATA_DIR" "$DP_CHECK_REPORT_DIR"
+
+          echo "Using Dependency-Check data directory: $DC_DATA_DIR"
+          echo "Using report directory: $DP_CHECK_REPORT_DIR"
+
+          DC_ARGS="--project ${IMAGE_REPO_NAME} --scan . --out ${DP_CHECK_REPORT_DIR} --format JSON --data ${DC_DATA_DIR}"
+
+          if [ -n "$DEP_CHECK_FAIL_CVSS" ]; then
+            DC_ARGS="$DC_ARGS --failOnCVSS $DEP_CHECK_FAIL_CVSS"
+          fi
+
+          # Dependency-Check may return a non-zero code for vulnerability findings.
+          # Keep the report and decide whether to fail based on DEP_CHECK_FAIL_CVSS.
+          set +e
+          "$DCPATH" $DC_ARGS
+          DC_EXIT=$?
+          set -e
+
+          if [ "$DC_EXIT" -ne 0 ]; then
+            if [ -n "$DEP_CHECK_FAIL_CVSS" ]; then
+              echo "Dependency-Check returned exit code $DC_EXIT. Failing because DEP_CHECK_FAIL_CVSS is configured."
+              exit "$DC_EXIT"
+            else
+              echo "Dependency-Check returned exit code $DC_EXIT. Continuing because no CVSS threshold is configured."
+            fi
+          else
+            echo "Dependency-Check completed successfully."
+          fi
+        else
+          echo "RUN_DP_CHECK=false. Skipping Dependency-Check."
+        fi
+
+      - echo "===== SONARCLOUD ANALYSIS ====="
+      - |
+        bash -c '
+        set -euo pipefail
+
+        echo "SonarCloud host: $HOST"
+        echo "SonarCloud organization: $Organization"
+        echo "SonarCloud project key: $Project"
+
+        if [ -z "$LOGIN" ] || [ -z "$HOST" ] || [ -z "$Organization" ] || [ -z "$Project" ]; then
+          echo "ERROR: One or more SonarCloud environment variables are empty."
+          exit 1
+        fi
+
+        echo "Validating SonarCloud token..."
+        AUTH_RESPONSE=$(curl -fsS --user "$LOGIN:" "$HOST/api/authentication/validate")
+        echo "$AUTH_RESPONSE" | jq .
+        echo "$AUTH_RESPONSE" | jq -e ".valid == true" >/dev/null
+        echo "SonarCloud authentication successful."
+
+        SCANNER_BIN="$(find . -maxdepth 4 -type f -path "./sonar-scanner-*/bin/sonar-scanner" | head -n 1)"
+        if [ -z "$SCANNER_BIN" ] || [ ! -x "$SCANNER_BIN" ]; then
+          echo "ERROR: SonarScanner executable was not found."
+          exit 1
+        fi
+
+        echo "Running SonarScanner..."
+        "$SCANNER_BIN" \
+          -Dsonar.host.url="$HOST" \
+          -Dsonar.token="$LOGIN" \
+          -Dsonar.organization="$Organization" \
+          -Dsonar.projectKey="$Project" \
+          -Dsonar.qualitygate.wait=true \
+          -Dsonar.qualitygate.timeout=300 \
+          2>&1 | tee sonar-output.txt
+
+        echo "Fetching SonarCloud Quality Gate result..."
+        curl -fsS --user "$LOGIN:" \
+          --get \
+          --data-urlencode "projectKey=$Project" \
+          "$HOST/api/qualitygates/project_status" \
+          -o result.json
+
+        jq . result.json
+        jq -e ".projectStatus.status == \"OK\"" result.json >/dev/null
+        echo "SonarCloud Quality Gate PASSED."
+        '
+
+      - echo "===== PREPARING ECR IMAGE ====="
+      - |
+        set -e
+        AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+
+        if [ -z "$IMAGE_TAG" ]; then
+          IMAGE_TAG="${CODEBUILD_BUILD_NUMBER:-$(date +%Y%m%d%H%M%S)}"
+        fi
+
+        IMAGE_FULLNAME="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com/${IMAGE_REPO_NAME}:${IMAGE_TAG}"
+
+        echo "Image: $IMAGE_FULLNAME"
+        aws ecr describe-repositories --repository-names "$IMAGE_REPO_NAME" >/dev/null 2>&1 \
+          || aws ecr create-repository --repository-name "$IMAGE_REPO_NAME" >/dev/null
+
+        aws ecr get-login-password --region "$AWS_DEFAULT_REGION" \
+          | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+
+        docker build -t "${IMAGE_REPO_NAME}:${IMAGE_TAG}" .
+        docker tag "${IMAGE_REPO_NAME}:${IMAGE_TAG}" "$IMAGE_FULLNAME"
+
+        printf '%s\n' "$IMAGE_FULLNAME" > image-uri.txt
+
+  post_build:
+    commands:
+      - echo "===== POST_BUILD PHASE ====="
+      - |
+        set -e
+
+        IMAGE_FULLNAME="$(cat image-uri.txt)"
+        IMAGE_TAG="${IMAGE_TAG:-${CODEBUILD_BUILD_NUMBER:-latest}}"
+
+        echo "Pushing image to ECR: $IMAGE_FULLNAME"
+        docker push "$IMAGE_FULLNAME"
+
+      - echo "===== RUNNING TRIVY FILESYSTEM SCAN ====="
+      - |
+        set -e
+        mkdir -p trivy-reports
+
         ./bin/trivy filesystem . \
           --severity "$TRIVY_EXIT_SEVERITIES" \
           --format json \
