@@ -2,7 +2,7 @@ version: 0.2
 
 env:
   secrets-manager:
-    LOGIN: dev/sonar:sonartoken
+    LOGIN: dev/sonar:LOGIN
     HOST: dev/sonar:HOST
     Organization: dev/sonar:Organization
     Project: dev/sonar:Project
@@ -303,6 +303,7 @@ phases:
 
   post_build:
     commands:
+    
       - echo "===== POST_BUILD PHASE ====="
       - |
         set -e
@@ -311,6 +312,8 @@ phases:
         IMAGE_TAG="${IMAGE_TAG:-${CODEBUILD_BUILD_NUMBER:-latest}}"
 
         echo "Pushing image to ECR: $IMAGE_FULLNAME"
+        
+        
         docker push "$IMAGE_FULLNAME"
 
       - echo "===== RUNNING TRIVY FILESYSTEM SCAN ====="
