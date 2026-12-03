@@ -191,10 +191,10 @@ phases:
           echo "Skipping Dependency-Check."
         fi
 
-      
-      - echo "===== SonarCloud authentication test ====="
+            - echo "===== SonarCloud authentication test ====="
       - |
-        set -euo pipefail
+        bash -c '
+        set -eo pipefail
 
         echo "Host: $HOST"
         echo "Organization: $Organization"
@@ -213,13 +213,11 @@ phases:
 
         echo "$AUTH_RESPONSE" | jq .
 
-        echo "$AUTH_RESPONSE" | jq -e '.valid == true' > /dev/null
+        echo "$AUTH_RESPONSE" | jq -e ".valid == true" > /dev/null
 
         echo "SonarCloud authentication successful!"
 
         echo "===== Running SonarScanner ====="
-
-        set -o pipefail
 
         sonar-scanner \
           -Dsonar.host.url="$HOST" \
@@ -239,10 +237,10 @@ phases:
 
         jq . result.json
 
-        jq -e '.projectStatus.status == "OK"' result.json > /dev/null
+        jq -e ".projectStatus.status == \"OK\"" result.json > /dev/null
 
         echo "SonarCloud Quality Gate PASSED"
-
+        '
 
       # Sonar section commented out
 
