@@ -191,25 +191,58 @@ phases:
           echo "Skipping Dependency-Check."
         fi
 
-      - echo "Running SonarScanner..."
+      
+      - echo "===== SonarCloud authentication test ====="
       - |
-        sonar-scanner \
-          -Dsonar.login="$LOGIN" \
-          -Dsonar.host.url="$HOST" \
-          -Dsonar.projectKey="$Project" \
-          -Dsonar.organization="$Organization" \
-          2>&1 | tee sonar-output.txt || true
+        set -euo pipefail
 
-      - sleep 10
-      - curl -s "https://sonarcloud.io/api/qualitygates/project_status?projectKey=$Project" > result.json || true
+        echo "Host: $HOST"
+        echo "Organization: $Organization"
+        echo "Project: $Project"
 
-      - |
-        if [ -f result.json ] && [ "$(jq -r '.projectStatus.status' result.json 2>/dev/null)" = "ERROR" ]; then
-          echo "Sonar Quality Gate FAILED"
+        if [ -z "$LOGIN" ]; then
+          echo "ERROR: SonarCloud token is empty"
           exit 1
-        else
-          echo "Sonar Quality Gate passed or not present"
         fi
+
+        echo "Validating SonarCloud token..."
+
+        AUTH_RESPONSE=$(curl -fsS \
+          --user "$LOGIN:" \
+          "$HOST/api/authentication/validate")
+
+        echo "$AUTH_RESPONSE" | jq .
+
+        echo "$AUTH_RESPONSE" | jq -e '.valid == true' > /dev/null
+
+        echo "SonarCloud authentication successful!"
+
+        echo "===== Running SonarScanner ====="
+
+        set -o pipefail
+
+        sonar-scanner \
+          -Dsonar.host.url="$HOST" \
+          -Dsonar.token="$LOGIN" \
+          -Dsonar.organization="$Organization" \
+          -Dsonar.projectKey="$Project" \
+          -Dsonar.qualitygate.wait=true \
+          -Dsonar.qualitygate.timeout=300 \
+          2>&1 | tee sonar-output.txt
+
+        echo "===== Fetching Quality Gate result ====="
+
+        curl -fsS \
+          --user "$LOGIN:" \
+          "$HOST/api/qualitygates/project_status?projectKey=$Project" \
+          -o result.json
+
+        jq . result.json
+
+        jq -e '.projectStatus.status == "OK"' result.json > /dev/null
+
+        echo "SonarCloud Quality Gate PASSED"
+
 
       # Sonar section commented out
 
